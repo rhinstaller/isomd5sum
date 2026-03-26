@@ -41,6 +41,9 @@ with tempfile.TemporaryDirectory(prefix="isomd5test-") as tmpdir:
     except catch_error:
         subprocess.check_call(["genisoimage", "-o", "testiso.iso", tmpdir])
 
+    with open("empty.iso", 'w'):
+       pass
+
     if not os.path.exists("testiso.iso"):
         print("Error creating iso")
         sys.exit(1)
@@ -56,6 +59,10 @@ print("Implanting again w/o forcing -> %s" % rstr)
 # do it again with forcing, should work
 (rstr, pass_all) = pass_fail(pyisomd5sum.implantisomd5sum("testiso.iso", 1, 1), 0, pass_all)
 print("Implanting again forcing -> %s" % rstr)
+
+# check the empty (no PVD) iso
+(rstr, pass_all) = pass_fail(pyisomd5sum.checkisomd5sum("empty.iso"), -1, pass_all)
+print("Checking -> %s" % rstr)
 
 # check it
 (rstr, pass_all) = pass_fail(pyisomd5sum.checkisomd5sum("testiso.iso"), 1, pass_all)
@@ -80,6 +87,7 @@ print(rstr)
 
 # clean up
 os.unlink("testiso.iso")
+os.unlink("empty.iso")
 
 if pass_all:
     exit(0)

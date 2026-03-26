@@ -44,7 +44,7 @@ static unsigned char *read_primary_volume_descriptor(const int fd, off_t *const 
     sector_buffer = aligned_alloc((size_t) getpagesize(), SECTOR_SIZE * sizeof(*sector_buffer));
     /* Read n volume descriptors. */
     for (;;) {
-        if (read(fd, sector_buffer, SECTOR_SIZE) == -1) {
+        if (read(fd, sector_buffer, SECTOR_SIZE) <= 0) {
             free(sector_buffer);
             return NULL;
         }
