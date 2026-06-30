@@ -21,8 +21,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include "win32_compat.h"
+#include "simple_popt.h"
+/* Windows doesn't have termios, we'll provide simplified version */
+#include <conio.h>
+#else
 #include <popt.h>
 #include <termios.h>
+#endif
 
 #include "md5.h"
 #include "libcheckisomd5.h"
@@ -34,6 +42,15 @@ struct progressCBData {
 };
 
 int user_bailing_out(void) {
+#ifdef _WIN32
+    /* Windows implementation using _kbhit() and _getch() */
+    if (_kbhit()) {
+        int ch = _getch();
+        if (ch == 27) /* ESC key */
+            return 1;
+    }
+    return 0;
+#else
     struct timeval timev;
     fd_set rfds;
 
@@ -47,18 +64,24 @@ int user_bailing_out(void) {
         return 1;
 
     return 0;
+#endif
 }
 
 static int outputCB(void *const co, const long long offset, const long long total) {
     struct progressCBData *const data = co;
     int gaugeval = -1;
+    double pct = (100.0 * (double) offset) / (double) total;
+    
+    /* Cap percentage at 100% to avoid showing >100% due to read overshooting */
+    if (pct > 100.0) pct = 100.0;
 
     if (data->verbose) {
-        printf("\rChecking: %05.1f%%", (100.0 * (double) offset) / (double) total);
+        printf("\rChecking: %05.1f%%", pct);
         fflush(stdout);
     }
     if (data->gauge) {
-        gaugeval = (int) ((100.0 * (double) offset) / (double) total);
+        gaugeval = (int) pct;
+        if (gaugeval > 100) gaugeval = 100;
         if (gaugeval != data->gaugeat) {
             printf("%d\n", gaugeval);
             fflush(stdout);
@@ -69,7 +92,7 @@ static int outputCB(void *const co, const long long offset, const long long tota
 }
 
 static int usage(void) {
-    fprintf(stderr, "Usage: checkisomd5 [--md5sumonly] [--verbose] [--gauge] <isofilename>|<blockdevice>\n\n");
+    fprintf(stderr, "Usage: checkisomd5 [--md5sumonly] [--verbose] [--gauge] [--supported-iso] <isofilename>|<blockdevice>\n\n");
     return 1;
 }
 
@@ -108,7 +131,15 @@ int processExitStatus(const int rc) {
             break;
     }
 
+#ifdef _WIN32
+    /* On Windows, write to stdout for better PowerShell compatibility */
+    printf("\nThe media check is complete, the result is: %s\n", result);
+    fflush(stdout);
+#else
+    /* On Unix/Linux, write to stderr (standard behavior) */
     fprintf(stderr, "\nThe media check is complete, the result is: %s\n", result);
+    fflush(stderr);
+#endif
 
     return exit_rc;
 }
@@ -121,11 +152,13 @@ int main(int argc, const char **argv) {
 
     int md5only = 0;
     int help = 0;
+    int supported = 0;
 
     struct poptOption options[] = {
         { "md5sumonly", 'o', POPT_ARG_NONE, &md5only, 0 },
         { "verbose", 'v', POPT_ARG_NONE, &data.verbose, 0 },
         { "gauge", 'g', POPT_ARG_NONE, &data.gauge, 0 },
+        { "supported-iso", 'S', POPT_ARG_NONE, &supported, 0 },
         { "help", 'h', POPT_ARG_NONE, &help, 0 },
         { 0, 0, 0, 0, 0 }
     };
@@ -143,7 +176,8 @@ int main(int argc, const char **argv) {
 
     if (help) {
         poptFreeContext(optCon);
-        return usage();
+        usage();
+        return 0;
     }
 
     const char **args = poptGetArgs(optCon);
@@ -167,6 +201,10 @@ int main(int argc, const char **argv) {
 
     printf("Press [Esc] to abort check.\n");
 
+#ifdef _WIN32
+    /* Windows doesn't need terminal configuration for _kbhit() */
+    rc = mediaCheckFile(args[0], outputCB, &data);
+#else
     static struct termios oldt;
     struct termios newt;
     tcgetattr(0, &oldt);
@@ -175,10 +213,20 @@ int main(int argc, const char **argv) {
     tcsetattr(0, TCSANOW, &newt);
     rc = mediaCheckFile(args[0], outputCB, &data);
     tcsetattr(0, TCSANOW, &oldt);
+#endif
 
-    if (data.verbose)
+    if (data.verbose) {
         printf("\n");
+        fflush(stdout);
+    }
 
     poptFreeContext(optCon);
-    return processExitStatus(rc);
+    int exit_rc = processExitStatus(rc);
+    if (exit_rc == 0 && supported) {
+        if (isSupportedFile(args[0]) != 1) {
+            fprintf(stderr, "This is not a supported ISO.\n");
+            return 1;
+        }
+    }
+    return exit_rc;
 }

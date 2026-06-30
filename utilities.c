@@ -19,14 +19,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#include "win32_compat.h"
+#else
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include "md5.h"
+#include "sha256.h"
 
 #include "utilities.h"
 
-static unsigned char *read_primary_volume_descriptor(const int fd, off_t *const offset) {
+static unsigned char *read_primary_volume_descriptor(const int fd, int64_t *const offset) {
     /*
      * According to ECMA-119 8.1.1.
      */
@@ -35,7 +42,7 @@ static unsigned char *read_primary_volume_descriptor(const int fd, off_t *const 
            ADDITIONAL = 2,
            PARTITION = 3,
            SET_TERMINATOR = 255 };
-    off_t nbyte = SYSTEM_AREA_SIZE;
+    int64_t nbyte = SYSTEM_AREA_SIZE;
     /* Skip unused system area. */
     if (lseek(fd, nbyte, SEEK_SET) == -1) {
         return NULL;
@@ -45,31 +52,40 @@ static unsigned char *read_primary_volume_descriptor(const int fd, off_t *const 
     /* Read n volume descriptors. */
     for (;;) {
         if (read(fd, sector_buffer, SECTOR_SIZE) == -1) {
-            free(sector_buffer);
+            aligned_free(sector_buffer);
             return NULL;
         }
         if (sector_buffer[0] == PRIMARY) {
             break;
         } else if (sector_buffer[0] == SET_TERMINATOR) {
+            aligned_free(sector_buffer);
             return NULL;
         }
-        nbyte *= SECTOR_SIZE;
+        nbyte += SECTOR_SIZE;
     }
     *offset = nbyte;
     return sector_buffer;
 }
 
-static off_t isosize(const unsigned char *const buffer) {
+static int64_t isosize(const unsigned char *const buffer) {
     /*
      * Doing multiplications so that it can be guaranteed that the big endian
      * number is converted to the systems endianness without knowing the
      * endianness of the system.
+     * CRITICAL: Must use explicit 64-bit arithmetic to avoid overflow on Windows!
      */
-    off_t result = buffer[SIZE_OFFSET] * 0x1000000 +
-                   buffer[SIZE_OFFSET + 1] * 0x10000 +
-                   buffer[SIZE_OFFSET + 2] * 0x100 + buffer[SIZE_OFFSET + 3];
+    
+    /* Use explicit int64_t to ensure 64-bit arithmetic on all platforms */
+    int64_t result = 0;
+    result += ((int64_t)buffer[SIZE_OFFSET]) << 24;      /* byte 0 * 2^24 */
+    result += ((int64_t)buffer[SIZE_OFFSET + 1]) << 16;  /* byte 1 * 2^16 */
+    result += ((int64_t)buffer[SIZE_OFFSET + 2]) << 8;   /* byte 2 * 2^8 */
+    result += ((int64_t)buffer[SIZE_OFFSET + 3]);        /* byte 3 */
+    
+    /* Multiply by sector size to get bytes */
     result *= SECTOR_SIZE;
-    return result;
+    
+    return result;  /* Return int64_t directly, no truncation! */
 }
 
 static size_t starts_with(const char *const buffer, const char *const string) {
@@ -99,25 +115,25 @@ static size_t matches_number(char *const buffer, size_t index,
     return 0UL;
 }
 
-off_t primary_volume_size(const int isofd, off_t *const offset) {
+int64_t primary_volume_size(const int isofd, int64_t *const offset) {
     unsigned char *buffer = read_primary_volume_descriptor(isofd, offset);
     if (buffer == NULL)
         return 0;
-    off_t tmp = isosize(buffer);
-    free(buffer);
+    int64_t tmp = isosize(buffer);
+    aligned_free(buffer);
     return tmp;
 }
 
 /* Find the primary volume descriptor and return parsed information from it. */
 struct volume_info *const parsepvd(const int isofd) {
     char buffer[APPDATA_SIZE];
-    off_t offset;
+    int64_t offset;
 
     enum task_status {
         TASK_SUPPORTED = 1,
         TASK_FRAGCOUNT = 1 << 1,
         TASK_FRAGSUM = 1 << 2,
-        TASK_MD5 = 1 << 3,
+        TASK_HASH = 1 << 3,  /* Renamed from TASK_MD5 to be hash-agnostic */
         TASK_SKIP = 1 << 4,
         TASK_DONE = (1 << 5) - 1
     };
@@ -136,12 +152,14 @@ struct volume_info *const parsepvd(const int isofd) {
     result->fragmentcount = FRAGMENT_COUNT;
     result->offset = offset;
     result->isosize = isosize(aligned_buffer);
+    result->use_sha256 = false;  /* Default to MD5 for backward compatibility */
 
-    free(aligned_buffer);
+    aligned_free(aligned_buffer);
 
     for (size_t index = 0; index < APPDATA_SIZE;) {
         size_t len;
-        if ((len = starts_with(buffer + index, "ISO MD5SUM = "))) {
+        /* Check for SHA-256 hash first (preferred) */
+        if ((len = starts_with(buffer + index, "ISO SHA256SUM = "))) {
             index += len;
             if (index + HASH_SIZE >= APPDATA_SIZE)
                 goto fail;
@@ -149,7 +167,23 @@ struct volume_info *const parsepvd(const int isofd) {
             memcpy(result->hashsum, buffer + index, HASH_SIZE);
             result->hashsum[HASH_SIZE] = '\0';
             index += HASH_SIZE;
-            task |= TASK_MD5;
+            result->use_sha256 = true;
+            task |= TASK_HASH;
+            /* Skip to next semicolon. */
+            for (char *p = buffer + index; index < APPDATA_SIZE && *p != ';';
+                 p++, index++) {
+            }
+        } else if ((len = starts_with(buffer + index, "ISO MD5SUM = "))) {
+            /* Fall back to MD5 for backward compatibility */
+            index += len;
+            if (index + MD5_HASH_SIZE >= APPDATA_SIZE)
+                goto fail;
+
+            memcpy(result->hashsum, buffer + index, MD5_HASH_SIZE);
+            result->hashsum[MD5_HASH_SIZE] = '\0';
+            index += MD5_HASH_SIZE;
+            result->use_sha256 = false;
+            task |= TASK_HASH;
             /* Skip to next semicolon. */
             for (char *p = buffer + index; index < APPDATA_SIZE && *p != ';';
                  p++, index++) {
@@ -166,12 +200,26 @@ struct volume_info *const parsepvd(const int isofd) {
             task |= TASK_SUPPORTED;
         } else if ((len = starts_with(buffer + index, "FRAGMENT SUMS = "))) {
             index += len;
-            if (index + FRAGMENT_SUM_SIZE >= APPDATA_SIZE)
+            if (index >= APPDATA_SIZE)
                 goto fail;
-            memcpy(result->fragmentsums, buffer + index, FRAGMENT_SUM_SIZE);
-            result->fragmentsums[FRAGMENT_SUM_SIZE] = '\0';
+            
+            /* Find the end of the fragment sum (semicolon) */
+            size_t frag_len = 0;
+            while (index + frag_len < APPDATA_SIZE && 
+                   buffer[index + frag_len] != ';' && 
+                   frag_len < FRAGMENT_SUM_SIZE) {
+                frag_len++;
+            }
+            
+            if (index + frag_len >= APPDATA_SIZE || frag_len > FRAGMENT_SUM_SIZE)
+                goto fail;
+                
+            memcpy(result->fragmentsums, buffer + index, frag_len);
+            result->fragmentsums[frag_len] = '\0';
             task |= TASK_FRAGSUM;
-            index += FRAGMENT_SUM_SIZE;
+            index += frag_len;
+            
+            /* Skip to next semicolon if not already there */
             for (char *p = buffer + index; index < APPDATA_SIZE && *p != ';';
                  p++, index++) {
             }
@@ -185,7 +233,7 @@ struct volume_info *const parsepvd(const int isofd) {
             break;
     }
 
-    if (task < TASK_SKIP + TASK_MD5) {
+    if (task < TASK_SKIP + TASK_HASH) {
     fail:
         free(result);
         return NULL;
@@ -206,12 +254,13 @@ struct volume_info *const parsepvd(const int isofd) {
  */
 bool validate_fragment(const MD5_CTX *const hashctx, const size_t fragment,
                        const size_t fragmentsize, const char *const fragmentsums, char *hashsums) {
-    unsigned char digest[HASH_SIZE / 2];
+    unsigned char digest[MD5_HASH_SIZE / 2];
     MD5_CTX ctx;
     memcpy(&ctx, hashctx, sizeof(ctx));
     MD5_Final(digest, &ctx);
     size_t j = (fragment - 1) * fragmentsize;
-    for (size_t i = 0; i < MIN(fragmentsize, HASH_SIZE / 2); i++) {
+    
+    for (size_t i = 0; i < MIN(fragmentsize, MD5_HASH_SIZE / 2); i++) {
         char tmp[3];
         /*
          * Using "3" to avoid compiler warning about truncation.
@@ -219,8 +268,9 @@ bool validate_fragment(const MD5_CTX *const hashctx, const size_t fragment,
         snprintf(tmp, 3, "%01x", digest[i]);
         if (hashsums != NULL)
             strncat(hashsums, tmp, 1);
-        if (fragmentsums != NULL && tmp[0] != fragmentsums[j++])
+        if (fragmentsums != NULL && tmp[0] != fragmentsums[j++]) {
             return false;
+        }
     }
     return true;
 }
@@ -229,8 +279,46 @@ bool validate_fragment(const MD5_CTX *const hashctx, const size_t fragment,
  * Finalize hashctx and store it in hashsum in base 16.
  */
 void md5sum(char *const hashsum, MD5_CTX *const hashctx) {
-    unsigned char digest[HASH_SIZE / 2];
+    unsigned char digest[MD5_HASH_SIZE / 2];
     MD5_Final(digest, hashctx);
+    *hashsum = '\0';
+    for (size_t i = 0; i < MD5_HASH_SIZE / 2; i++) {
+        char tmp[3];
+        snprintf(tmp, 3, "%02x", digest[i]);
+        strncat(hashsum, tmp, 2);
+    }
+}
+
+/**
+ * Finalize fragment hash for SHA-256 and validate/store it.
+ * Similar to validate_fragment but for SHA-256 hashes.
+ */
+bool validate_fragment_sha256(const SHA256_CTX *const hashctx, const size_t fragment,
+                              const size_t fragmentsize, const char *const fragmentsums, char *hashsums) {
+    unsigned char digest[HASH_SIZE / 2];
+    SHA256_CTX ctx;
+    memcpy(&ctx, hashctx, sizeof(ctx));
+    SHA256_Final(digest, &ctx);
+    size_t j = (fragment - 1) * fragmentsize;
+    
+    for (size_t i = 0; i < MIN(fragmentsize, HASH_SIZE / 2); i++) {
+        char tmp[3];
+        snprintf(tmp, 3, "%01x", digest[i]);
+        if (hashsums != NULL)
+            strncat(hashsums, tmp, 1);
+        if (fragmentsums != NULL && tmp[0] != fragmentsums[j++]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Finalize SHA-256 hashctx and store it in hashsum in base 16.
+ */
+void sha256sum(char *const hashsum, SHA256_CTX *const hashctx) {
+    unsigned char digest[HASH_SIZE / 2];
+    SHA256_Final(digest, hashctx);
     *hashsum = '\0';
     for (size_t i = 0; i < HASH_SIZE / 2; i++) {
         char tmp[3];

@@ -24,11 +24,16 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include "win32_compat.h"
+#else
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <string.h>
 #include <unistd.h>
+#endif
 
 #include "md5.h"
 #include "libimplantisomd5.h"
@@ -60,8 +65,8 @@ int implantISOFile(const char *iso, int supported, int forceit, int quiet, char 
 
 int implantISOFD(int isofd, int supported, int forceit, int quiet, char **errstr) {
 
-    off_t pvd_offset;
-    const off_t isosize = primary_volume_size(isofd, &pvd_offset);
+    int64_t pvd_offset;
+    const int64_t isosize = primary_volume_size(isofd, &pvd_offset);
     if (isosize == 0) {
         *errstr = "Could not find primary volume!";
         return -1;
@@ -105,17 +110,17 @@ int implantISOFD(int isofd, int supported, int forceit, int quiet, char **errstr
     unsigned char *buffer;
     buffer = aligned_alloc(pagesize, buffer_size * sizeof(*buffer));
 
-    const off_t total_size = isosize - SKIPSECTORS * SECTOR_SIZE;
-    const off_t fragment_size = total_size / (FRAGMENT_COUNT + 1);
+    const int64_t total_size = isosize - SKIPSECTORS * SECTOR_SIZE;
+    const int64_t fragment_size = total_size / (FRAGMENT_COUNT + 1);
     size_t previous_fragment = 0UL;
-    off_t offset = 0LL;
+    int64_t offset = 0LL;
     while (offset < total_size) {
         const size_t nbyte = MIN((size_t)(total_size - offset), buffer_size);
         ssize_t nread = read(isofd, buffer, nbyte);
         if (nread <= 0L)
             break;
 
-        MD5_Update(&hashctx, buffer, (unsigned int) nread);
+        MD5_Update(&hashctx, buffer, (size_t) nread);
         const size_t current_fragment = offset / fragment_size;
         const size_t fragmentsize = FRAGMENT_SUM_SIZE / FRAGMENT_COUNT;
         /* If we're onto the next fragment, calculate the previous sum and check. */
@@ -126,9 +131,9 @@ int implantISOFD(int isofd, int supported, int forceit, int quiet, char **errstr
 
         offset += nread;
     }
-    free(buffer);
+    aligned_free(buffer);
 
-    char hashsum[HASH_SIZE + 1];
+    char hashsum[MD5_HASH_SIZE + 1];
     md5sum(hashsum, &hashctx);
     if (!quiet) {
         printf("Inserting md5sum into iso image...\n");

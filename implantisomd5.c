@@ -20,7 +20,12 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+
+#ifdef _WIN32
+#include "simple_popt.h"
+#else
 #include <popt.h>
+#endif
 
 #include "md5.h"
 #include "libimplantisomd5.h"
@@ -57,7 +62,8 @@ int main(int argc, const char **argv) {
 
     if (help) {
         poptFreeContext(optCon);
-        return usage();
+        usage();
+        return 0;
     }
 
     const char **args = poptGetArgs(optCon);
