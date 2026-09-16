@@ -6,12 +6,14 @@ implantisomd5 \(em implant an MD5 checksum in an ISO9660 image
 \fBimplantisomd5\fR [\fB\-\-force\fP]  [\fB\-\-supported-iso\fP]  [isofilename]
 .SH "DESCRIPTION"
 .PP
-This manual page documents briefly the \fBimplantisomd5\fR command. \fBimplantisomd5\fR is a program that embeds an MD5 checksum in an unused section of and ISO9660 (.iso) image.  This checksum can later be compared to the .iso, or a block device, using the corresponding \fBcheckisomd5\fR command.
+This manual page documents briefly the \fBimplantisomd5\fR command. \fBimplantisomd5\fR is a program that embeds an MD5 checksum in an unused section of an ISO9660 (.iso) image.  This checksum can later be compared to the .iso, or a block device, using the corresponding \fBcheckisomd5\fR command.
 .SH "OPTIONS"
-.IP "\fB\-\-force\fP" 10
+.IP "\fB\-f\fP, \fB\-\-force\fP" 10
 Force an existing checksum to be overwritten.
-.IP "\fB\-\-supported-iso\fP" 10
+.IP "\fB\-S\fP, \fB\-\-supported-iso\fP" 10
 Indicate that the image will be written to a "supported" media, such as pressed CD.  On Red Hat-based Anaconda installers, this bypasses the prompt to check the CD.
+.IP "\fB\-h\fP, \fB\-\-help\fP" 10
+Display a short usage message.
 .SH "SEE ALSO"
 .PP
 checkisomd5 (1).
